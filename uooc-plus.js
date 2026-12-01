@@ -1,4 +1,4 @@
-// UOOC 助手 Plus — MV3 content script (world: MAIN)
+﻿// UOOC 助手 Plus — MV3 content script (world: MAIN)
 // 由 UOOC-Assistant-Enhanced 3.3.0 (MIT, 理不尽) 改造而来，改动见 CHANGELOG.md
 
 (function() {
@@ -82,7 +82,26 @@
         } catch (e) { }
     }
 
-    showDebugBanner('[UOOC助手] v3.4.12 已加载 — 查看控制台获取详情');
+    showDebugBanner('[UOOC助手] v3.4.17 已加载 — 查看控制台获取详情');
+
+    // ==================== 日志缓冲 ====================
+    // 连播卡住时，控制台里滚过的日志已经找不回来了。
+    // 这里把最近 400 条 console.log 存下来，出问题执行 copy(__uoocLog()) 就能整段发出来。
+    var __uoocLogBuf = [];
+    (function () {
+        var orig = console.log;
+        console.log = function () {
+            try {
+                var line = Array.prototype.map.call(arguments, function (a) {
+                    return typeof a === 'string' ? a : '[' + typeof a + ']';
+                }).join(' ');
+                __uoocLogBuf.push(new Date().toLocaleTimeString() + '  ' + line);
+                if (__uoocLogBuf.length > 400) __uoocLogBuf.shift();
+            } catch (e) { }
+            return orig.apply(console, arguments);
+        };
+    })();
+    window.__uoocLog = function () { return __uoocLogBuf.join('\n'); };
 
     // ==================== LLM配置管理模块 ====================
     const LLMConfig = {
@@ -3640,7 +3659,11 @@
         return true;
     }
 
+    var __hotkeysBound = false;
     function bindHotkeys() {
+        // videoPulse 每次心跳都会调到这里，绑过一次就别再绑、也别再刷日志
+        if (__hotkeysBound && document.onkeydown) return;
+        __hotkeysBound = true;
         console.log('[UOOC助手] 绑定键盘快捷键');
         document.onkeydown = function(event) {
             var video = document.getElementById('player_html5_api') ||
@@ -3736,6 +3759,19 @@
     // 新版按文件名后缀区分资源类型：测验 / 讨论 / 文档都不是 .mp4
     function newItemIsVideo(item) {
         return /\.(mp4|m3u8|flv|mov|avi|mkv)$/i.test(newItemText(item));
+    }
+
+    // 兜底：有些课（尤其"子系列/小节分组"里的资源）列表项只显示任务名、
+    // 不带 .mp4 后缀，纯靠后缀判断会一条视频都认不出来。
+    // 这里认视频图标 / video 元素，但排掉明显是测验、作业、讨论、文档的项。
+    function newItemLooksVideo(item) {
+        if (!item) return false;
+        if (newItemIsVideo(item)) return true;
+        var text = newItemText(item);
+        if (/测验|作业|考试|讨论|文档|附件|下载/.test(text)) return false;
+        if (item.querySelector('video, .vjs-tech')) return true;
+        if (item.querySelector('[class*="icon-video"], [class*="video-icon"], [class*="icon_play"], [class*="icon-play"]')) return true;
+        return false;
     }
 
     // ---------- 当前位置解析 ----------
@@ -3836,7 +3872,7 @@
         if (!list) return null;
         var items = itemsIn(list);
         for (var i = 0; i < items.length; i++) {
-            if (newItemIsVideo(items[i])) return items[i];
+            if (newItemLooksVideo(items[i])) return items[i];
         }
         return null;
     }
@@ -3938,9 +3974,19 @@
         if (resList) {
             var items = itemsIn(resList);
             for (var i = 0; i < items.length; i++) {
-                if (newItemIsVideo(items[i])) {
+                if (newItemLooksVideo(items[i])) {
                     clickNewItem(items[i], '第' + (depth + 1) + '层');
                     return true;
+                }
+            }
+            // ★ 别急着 return false：有些"子系列"节点自己挂着一份资源列表
+            //   （例如一条文档），真正的视频却在它下面的子级 ul 里。
+            //   老代码在这里直接返回，整棵子树就被漏掉了 —— 表现就是"检测不到子系列视频"。
+            var subUlFallback = findChildUL(li);
+            if (subUlFallback) {
+                var fbSubs = childLIs(subUlFallback);
+                for (var f = 0; f < fbSubs.length; f++) {
+                    if (tryNode(fbSubs[f], depth + 1)) return true;
                 }
             }
             return false;   // 这层有资源，但都不是视频
@@ -4019,12 +4065,15 @@
                 if (list2) {
                     var its = itemsIn(list2);
                     for (var i2 = 0; i2 < its.length; i2++) {
-                        if (newItemIsVideo(its[i2])) {
+                        if (newItemLooksVideo(its[i2])) {
                             clickNewItem(its[i2], '第' + (depth + 1) + '层');
                             return;
                         }
                     }
                 }
+                // 展开过但没找到可播视频：把"已展开"的闸放开，
+                // 否则这一整棵子树在本次会话里再也不会被重试（假性"检测不到"）。
+                delete __openedSections[key];
                 console.log('[UOOC助手] 连播(新版): 「' + titleText + '」下面没有可播视频' +
                             '（子级=' + (ul2 ? childLIs(ul2).length : '无') +
                             ' 资源=' + (list2 ? itemsIn(list2).length : '无') + '），往后走');
@@ -4113,7 +4162,7 @@
                 var items = itemsIn(list);
                 var at = items.indexOf(pos.item);
                 for (var k = at + 1; k < items.length; k++) {
-                    if (newItemIsVideo(items[k])) { clickNewItem(items[k], '同节'); return; }
+                    if (newItemLooksVideo(items[k])) { clickNewItem(items[k], '同节'); return; }
                 }
             }
         }
@@ -4215,6 +4264,76 @@
     }
     window.__uoocDump = dumpNewCatalog;
 
+    // 诊断 2：把新版目录按层级摊开 —— 每一层是"折叠 / 资源 / 空"，
+    // 资源项标出脚本认不认得出这是视频。连播漏节点时先跑 __uoocTree()。
+    function dumpCatalogTree() {
+        var root = document.querySelector(NEW_CAT);
+        if (!root) {
+            // 旧版目录：AngularJS 的 .basic 行，层级靠 paddingLeft 缩进
+            var rows = Array.prototype.slice.call(document.querySelectorAll('.basic'));
+            if (!rows.length) {
+                console.log('[UOOC助手][树] 两种目录都没找到（新版容器没有、.basic 也是 0）');
+                return [];
+            }
+            var oldOut = [];
+            for (var j = 0; j < rows.length; j++) {
+                var r = rows[j];
+                var ng = r.getAttribute('ng-click') || '';
+                var kind;
+                if (ng.indexOf('toggleChapter') >= 0) {
+                    var nx = rows[j + 1];
+                    kind = (nx && oldDepth(nx) > oldDepth(r)) ? '目录(已展开)' : '目录(折叠)';
+                } else if (ng.indexOf('goSource') >= 0) {
+                    kind = isVideoRow(r) ? '视频✓' : '跳过';
+                } else {
+                    kind = '其它';
+                }
+                oldOut.push({
+                    缩进: oldDepth(r),
+                    状态: kind + (r.classList.contains('complete') ? '·已完成' : ''),
+                    标题: (r.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 34),
+                    ngClick: ng.slice(0, 34)
+                });
+            }
+            console.log('[UOOC助手][树·旧版] ' + location.href + '  共 ' + oldOut.length + ' 行');
+            console.table(oldOut);
+            return oldOut;
+        }
+        var out = [];
+        (function walk(ul, depth) {
+            var lis = childLIs(ul);
+            for (var i = 0; i < lis.length; i++) {
+                var li = lis[i];
+                var t = directTitle(li);
+                var name = t ? (t.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 34) : '(无标题)';
+                var res = findResourceList(li);
+                var sub = findChildUL(li);
+                out.push({
+                    层: depth,
+                    状态: sub ? '折叠(有子级)' : (res ? '叶(有资源)' : '空(未渲染)'),
+                    标题: name,
+                    id: idOfTitle(t)
+                });
+                if (res) {
+                    var its = itemsIn(res);
+                    for (var k = 0; k < its.length; k++) {
+                        out.push({
+                            层: depth + 1,
+                            状态: newItemLooksVideo(its[k]) ? '视频✓' : '跳过',
+                            标题: newItemText(its[k]).slice(0, 34),
+                            id: ''
+                        });
+                    }
+                }
+                if (sub) walk(sub, depth + 1);
+            }
+        })(root, 1);
+        console.log('[UOOC助手][树] ' + location.href + '  共 ' + out.length + ' 行');
+        console.table(out);
+        return out;
+    }
+    window.__uoocTree = dumpCatalogTree;
+
     // 自愈：停在空态上（有目录、没播放器、没当前项）时主动往下推一次。
     // 换章被中断、刷新后落回空页、点开节点却没选资源，都靠它接上。
     // 新版和老版都要管 —— 刷新后不会自己"续上"连播，这是最大的一处断点。
@@ -4277,7 +4396,13 @@
     }
 
     function isVideoRow(node) {
-        return Boolean(node && node.querySelector('[class*="video"], .video-icon, span.icon-video'));
+        if (!node) return false;
+        var text = (node.innerText || '').replace(/\s+/g, ' ').trim();
+        // 测验/作业/讨论/文档优先排掉，免得图标类名误判
+        if (/测验|作业|讨论|文档|附件|考试/.test(text)) return false;
+        if (/\.(mp4|m3u8|flv|mov|avi|mkv)\b/i.test(text)) return true;
+        return Boolean(node.querySelector(
+            '[class*="video"], .video-icon, span.icon-video, [class*="icon-play"], [class*="icon-play"], video'));
     }
 
     // 旧版页面的回补：靠 .complete 类判断是否已看完
@@ -4299,6 +4424,54 @@
             window.__uoocLastForwardClick = Date.now();
             try { r.click(); } catch (e) { }
             videoPulse();
+            return true;
+        }
+        // 扫完了还是没找到 —— 很可能前面有折叠着的"子系列"，
+        // 它的视频行压根没渲染。先展开一个，下一轮再扫。
+        if (expandNextCollapsedOld()) return true;
+        return false;
+    }
+
+    // ---------- 旧版页面：把折叠的目录摊开 ----------
+    // 旧版目录折叠时子行根本不渲染，等于"看不见"，也就检测不到子系列里的视频。
+    var __oldExpandTried = {};
+
+    function oldDepth(row) {
+        if (!row) return -1;
+        var p = parseInt(getComputedStyle(row).paddingLeft, 10);
+        return isNaN(p) ? -1 : p;
+    }
+
+    function collectCollapsedOld() {
+        var rows = Array.prototype.slice.call(document.querySelectorAll('.basic'));
+        var out = [];
+        for (var i = 0; i < rows.length; i++) {
+            var r = rows[i];
+            var ng = r.getAttribute('ng-click') || '';
+            if (ng.indexOf('toggleChapter') < 0) continue;
+            var next = rows[i + 1];
+            if (next && oldDepth(next) > oldDepth(r)) continue;   // 已展开
+            out.push(r);
+        }
+        return out;
+    }
+
+    function expandNextCollapsedOld() {
+        var cands = collectCollapsedOld();
+        if (!cands.length) return false;
+        // 先钻深的：子系列比它所属的章更深，展开子系列能直接露出视频行
+        cands.sort(function (a, b) { return oldDepth(b) - oldDepth(a); });
+        for (var i = 0; i < cands.length; i++) {
+            var r = cands[i];
+            var label = (r.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+            if (__oldExpandTried[label]) continue;
+            __oldExpandTried[label] = 1;
+            console.log('[UOOC助手] 回补(旧版)：展开折叠节点「' + label + '」');
+            window.__uoocNavPending = true;
+            window.__uoocNavPendingAt = Date.now();
+            window.__uoocClickRowsBefore = document.querySelectorAll('.basic').length;
+            try { r.click(); } catch (e) { }
+            setTimeout(function () { window.__uoocNavPending = false; }, 4000);
             return true;
         }
         return false;
@@ -4330,7 +4503,7 @@
         var items = itemsIn(document);   // 只扫当前 DOM 里已经渲染出来的节点
         for (var i = 0; i < items.length; i++) {
             var it = items[i];
-            if (!newItemIsVideo(it)) continue;
+            if (!newItemLooksVideo(it)) continue;
             var label = newItemText(it);
             if (!label) continue;
             if (seen[label]) continue;                 // 已经播完过
@@ -4338,6 +4511,48 @@
             __openedSections['rev_' + label] = true;
             console.log('[UOOC助手] 回补(新版)：找到没看过的 → ' + label);
             clickNewItem(it, '回补');
+            return true;
+        }
+
+        // DOM 里没找到没看过的视频 —— 不代表真没有：折叠着的章/节/子系列
+        // 根本没渲染，扫不到。这里主动点开一个还没展开的节点，
+        // 下一轮回补就能看到它下面的资源了（一轮只展开一个，不至于把页面点乱）。
+        if (expandNextCollapsed()) return true;
+
+        return false;
+    }
+
+    // 找出还没展开的中间节点（既没有资源列表、也没有子级 ul）
+    function collectCollapsed(root) {
+        var out = [];
+        (function walk(ul, depth) {
+            if (!ul || depth > 6) return;
+            var lis = childLIs(ul);
+            for (var i = 0; i < lis.length; i++) {
+                var li = lis[i];
+                var res = findResourceList(li);
+                var sub = findChildUL(li);
+                if (!res && !sub) { out.push(li); continue; }
+                if (sub) walk(sub, depth + 1);
+            }
+        })(root, 1);
+        return out;
+    }
+
+    function expandNextCollapsed() {
+        var root = document.querySelector(NEW_CAT);
+        if (!root) return false;
+        var collapsed = collectCollapsed(root);
+        for (var i = 0; i < collapsed.length; i++) {
+            var li = collapsed[i];
+            var t = directTitle(li);
+            if (!t) continue;
+            var label = (t.innerText || '').trim().replace(/\s+/g, ' ');
+            var key = 'exp_' + (t.id || label);
+            if (__openedSections[key]) continue;   // 这个点过了，看下一个
+            __openedSections[key] = true;
+            console.log('[UOOC助手] 回补(新版)：展开没渲染的节点「' + label + '」');
+            try { t.click(); } catch (e) { }
             return true;
         }
         return false;
@@ -4570,7 +4785,7 @@
                     console.log('[UOOC助手] 后续没有可自动播放的视频，连播停止');
                 };
                 try {
-                    linearScan(10);
+                    linearScan(30);
                 } catch (err) {
                     console.error('[UOOC助手] 查找下一个视频出错:', err);
                 }
@@ -4850,7 +5065,7 @@
         var rate = document.getElementById('rate');
         var pro = window.__uoocStallProbe;
         var out = {
-            '版本': '3.4.12-plus',
+            '版本': '3.4.17-plus',
             '地址': location.href,
             '视频元素': v ? '有' : '没有',
             'videojs': typeof window.videojs === 'function' ? '有' : '没有',
